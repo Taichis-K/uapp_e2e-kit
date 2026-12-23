@@ -195,4 +195,30 @@ if ($pipelineState -eq "present") {
     Write-Host "3. [済] com.unity.pipeline は Packages\manifest.json に見つからない"
 }
 Write-Host "4. .gitignore の uapp_e2e/ 関連行は残っていても無害（気になるなら手動で削除）"
+# Unity CLI 1.4.0 以降の `pipeline install`（run-e2e -Editor / run-unity-tests -Editor の初回）は、エージェントのスキルを
+# **プロジェクトの中**（エージェントごとのフォルダ。例: .claude/skills/unity-pipeline/）に入れる（docs/design/pipeline-1.2-cli-1.4.md の方針 6）
+$skillDirs = @()
+try {
+    $skillDirs = @([System.IO.Directory]::GetDirectories((Resolve-UappFsPath $target), ".*") | ForEach-Object {
+        $d = [System.IO.Path]::Combine($_, "skills", "unity-pipeline")
+        if ([System.IO.Directory]::Exists($d)) { $d }
+    })
+} catch { }
+if ($skillDirs.Count -gt 0) {
+    Write-Host "5. [残] Unity のエージェントスキル unity-pipeline がプロジェクトにある（Unity CLI の pipeline install が入れたもの）:"
+    foreach ($d in $skillDirs) { Write-Host "     $d" }
+    Write-Host "     要らなければ、プロジェクトのフォルダで unity skill uninstall unity-pipeline（そのスキルを持つ全クライアントが対象）"
+} else {
+    Write-Host "5. [済] プロジェクトに unity-pipeline スキルは見つからない（.<クライアント>/skills/unity-pipeline/）"
+}
+# pipeline 1.2.0 は com.unity.test-framework を依存から外したので、installer が pipeline を上げたときに manifest へ足すことがある。
+# **installer は足した記録を持たない**ので「キットが足した」と断定しない・消す指示にしない（テストを壊しうる）
+try {
+    $deps = (Get-Content -LiteralPath $manifestForPipeline -Raw | ConvertFrom-Json).dependencies
+    # pipeline が 1.2.0 以上のときだけ出す（Unity のテンプレートは最初から test-framework を書くので、常に出すと雑音になる＝mac の指摘）
+    $pv = if ($pipelineState -eq "present") { Compare-UappPipelineVersion "$($pipeline.Version)" "1.2.0-pre.1" } else { $null }
+    if ($null -ne $pv -and $pv -ge 0 -and $deps -and (@($deps.PSObject.Properties.Name) -ccontains "com.unity.test-framework")) {
+        Write-Host "6. [--] com.unity.test-framework が Packages\manifest.json にある。installer が com.unity.pipeline を 1.2.0 へ上げたときに足した可能性がある（テストを持つなら残す）"
+    }
+} catch { }
 exit 0

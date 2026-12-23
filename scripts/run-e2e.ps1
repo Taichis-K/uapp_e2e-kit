@@ -784,12 +784,21 @@ if ($Editor) {
     # エディタが Pipeline 接続済みかを確認。未接続なら pipeline install → エディタ起動 → 接続待ち
     # ドメインリロード直後などは status が一瞬応答しない。1 回の失敗で「未接続」と決めない
     # （決めるとエディタを起動しにいく／下のロックファイル判定で無用に止まる）
+    # ダイアログ（Enter Safe Mode? など）で止まったエディタは待っても進まない。unity status の blockedBy を
+    # 最初の観測から 20 秒以上・3 回続けて観測したら止める（3 本の待ちすべて。Windows か CLI 1.4.0 以上だけ。docs/design/pipeline-1.2-cli-1.4.md の方針 7）
+    $dialogState = @{ Streak = 0; FirstAt = $null; Stop = $null }
+    function Step-BlockedDialog($Status) {
+        $m = Step-UappBlockedDialog -State $dialogState -Status $Status -ProjectDir $projectDir `
+            -GetCliVersion { Get-UappUnityCliVersion -UnityCli $unityCli -GlobalArgs $cliGlobalArgs }
+        if ($m) { throw $m }
+    }
     $status = $null
     for ($attempt = 0; $attempt -lt 3; $attempt++) {
         if ($attempt -gt 0) { Start-Sleep -Seconds 3 }
         $status = Invoke-UnityCliStatus -TimeoutSeconds $UnityCliProbeSeconds `
             -WaitMessage "[$projectName] Unity CLI の応答を待っています（unity status）..."
         if (Test-CliConnected -Status $status) { break }
+        Step-BlockedDialog $status
         if ($status.TimedOut) {
             # CLI 自体が壊れている（認証セッション stale 等）。-Editor は CLI 経由でしか
             # 成立しないので、黙って待ち続けずに原因と代替手段を示して止める
@@ -802,12 +811,13 @@ if ($Editor) {
     # エディタが動いている（ロックファイルがある）のに応答しない理由の大半は
     # **コンパイル/ドメインリロード中**。C# を直した直後に叩くのは日常なので、腰を据えて待つ
     if (-not (Test-CliConnected -Status $status) -and (Test-UnityProjectLocked -ProjectDir $projectDir)) {
-        Write-Host "[$projectName] エディタは起動中だが Pipeline が応答しない（コンパイル中の可能性）。最大 300 秒待ちます..."
+        Write-Host "[$projectName] エディタは起動中だが Pipeline が応答しない（コンパイル中か、ダイアログで止まっている可能性。ダイアログなら途中で止める）。最大 300 秒待ちます..."
         $wait = [System.Diagnostics.Stopwatch]::StartNew()
         while ($wait.Elapsed.TotalSeconds -lt 300) {
             Start-Sleep -Seconds 3
             $status = Invoke-UnityCliStatus -TimeoutSeconds $UnityCliProbeSeconds
             if (Test-CliConnected -Status $status) { break }
+            Step-BlockedDialog $status
         }
         Write-Host "[$projectName] 待機 $([int]$wait.Elapsed.TotalSeconds) 秒"
     }
@@ -820,12 +830,16 @@ if ($Editor) {
                    "二重起動はしません。エディタ側で com.unity.pipeline が入っているか（Package Manager）、" +
                    "接続が生きているか（unity status）を確認してください")
         }
+        # この Unity の版ではコンパイルできない pipeline が入っているなら、開く前に止める（開くと Enter Safe Mode? で止まる）
+        $inc = Test-UappPipelineIncompatible $projectDir
+        if ($inc.Incompatible) { throw (Format-UappPipelineIncompatibleMessage $inc) }
         Write-Host "[$projectName] エディタ未接続。Pipeline パッケージを確認してエディタを起動します..."
-        # 注意: 未導入の場合 Packages\manifest.json に com.unity.pipeline が追加される（VCS差分になる）
+        # 注意: 未導入の場合 Packages\manifest.json に com.unity.pipeline が追加される（VCS差分になる）。
+        # 未導入のときだけ、この Unity の版でキットが入れる版を --version で渡す（渡さないと CLI が最新を入れる。docs/design/pipeline-1.2-cli-1.4.md の方針 3）
         # -UnityCliNoSkill のときだけ、CLI 1.1.0 以上に --no-skill を付ける（既定は CLI の既定どおりスキルを入れる。docs/design/cli-pipeline-install-no-skill.md）
         $noSkill = Resolve-UappUnityCliNoSkill -Switch:$UnityCliNoSkill
         $cliVer = if ($noSkill) { Get-UappUnityCliVersion -UnityCli $unityCli -GlobalArgs $cliGlobalArgs } else { $null }
-        $null = Invoke-UnityCli (Get-UappPipelineInstallArgs -ProjectDir $projectDir -CliVersion $cliVer -NoSkill:$noSkill)
+        $null = Invoke-UnityCli (Get-UappPipelineInstallArgs -ProjectDir $projectDir -CliVersion $cliVer -NoSkill:$noSkill -Version (Get-UappPipelineInstallVersion $projectDir))
         # **パスは引用する**（-ArgumentList の配列は空白結合されるため、空白入りのパスが割れる）
         Start-Process -FilePath $unityCli -ArgumentList (@($cliGlobalArgs) + @("open", (Format-CliArg $projectDir))) | Out-Null
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -833,6 +847,7 @@ if ($Editor) {
             Start-Sleep -Seconds 5
             $status = Invoke-UnityCliStatus -TimeoutSeconds $UnityCliProbeSeconds
             if ((Test-CliConnected -Status $status) -and $status.Json.data.instances[0].state -eq "ready") { break }
+            Step-BlockedDialog $status
             if ($sw.Elapsed.TotalSeconds -gt 600) { throw "エディタの Pipeline 接続待ちがタイムアウト（600秒）。Editor.log を確認（macOS なら画面ロック中でもこうなる。docs/ai-loop.md）" }
         }
         Write-Host "[$projectName] エディタ接続完了（$([int]$sw.Elapsed.TotalSeconds)秒）"
@@ -840,7 +855,7 @@ if ($Editor) {
     # 導入のときに上げなかった（または導入より前からの）古い com.unity.pipeline のまま動いていることを見えるようにする（止めない）
     $pipeState = Get-UappPipelineUpgradeState $projectDir
     if ($pipeState.State -eq "older") {
-        Write-Host ("[$projectName] 注意: com.unity.pipeline $($pipeState.Current) はキットが検証した $($pipeState.Target) より古い。" +
+        Write-Host ("[$projectName] 注意: com.unity.pipeline $($pipeState.Current) は$(Format-UappPipelineTargetLabel $pipeState.Target)より古い。" +
                     $(if ([System.IO.File]::Exists((Resolve-UappFsPath (Join-UappPath $projectDir "uapp_e2e-inject.json")))) { "上げるなら inject-to-project.ps1 で -Eject してから -PipelineUpgrade yes で注入し直す" } else { "上げるなら install-to-project.ps1 を -PipelineUpgrade yes で実行し直す" }))
     }
 
@@ -871,7 +886,9 @@ if ($Editor) {
         if ($null -eq $probeClass -or $probeClass.Class -eq "permanent") {
             throw ("Unity CLI / com.unity.pipeline のバージョンが想定と異なります（eval の疎通に失敗: $detail）。" +
                    "'unity --version' と <プロジェクト>\Packages\manifest.json の com.unity.pipeline を確認する。" +
-                   "検証済みの組み合わせ: unity-cli 1.1.0 / com.unity.pipeline 1.0.1（キット 0.1.35 のリリース検証。Windows と macOS でエディタ直結と EditMode。1.1.0 は pipeline install がエージェントのスキルも入れる＝-UnityCliNoSkill で止める）、" +
+                   "検証済みの組み合わせ: unity-cli 1.4.0 / com.unity.pipeline 1.2.0（キット 0.1.36 のリリース検証。Windows と macOS でエディタ直結と EditMode。1.2.0 は Unity 6000.3.10 以前ではコンパイルできないので、キットはその Unity には 1.1.0 を入れる）、" +
+                   "unity-cli 1.4.0 / com.unity.pipeline 1.1.0（キット 0.1.36。Unity 6000.3.6f1・Windows でエディタ直結と EditMode）、" +
+                   "unity-cli 1.1.0 / com.unity.pipeline 1.0.1（キット 0.1.35 のリリース検証。Windows と macOS でエディタ直結と EditMode。1.1.0 は pipeline install がエージェントのスキルも入れる＝-UnityCliNoSkill で止める）、" +
                    "unity-cli 1.0.1 / com.unity.pipeline 1.0.1（キット 0.1.34 のリリース検証。Windows と macOS でエディタ直結と EditMode）、" +
                    "unity-cli 1.0.0 / com.unity.pipeline 1.0.0（キット 0.1.33 のリリース検証。Windows と macOS でエディタ直結と EditMode）、" +
                    "unity-cli 1.0.0-beta.17 / com.unity.pipeline 1.0.0-pre.1（キット 0.1.32 のリリース検証。Windows と macOS でエディタ直結と EditMode。1.0 で script eval_file が消えたので eval は script eval --file で送る）、" +

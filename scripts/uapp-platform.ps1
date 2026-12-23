@@ -318,13 +318,103 @@ function Get-UappPipelineInstallArgs {
       判定は `-ge 0` に固定する（`Compare-UappPipelineVersion` は読めないと $null を返す）。
       パスは素のまま返す（`Start-Process` へ渡すときだけ呼び手が引用する）。
     #>
-    param([string]$ProjectDir, [string]$CliVersion, [switch]$NoSkill)
+    param([string]$ProjectDir, [string]$CliVersion, [switch]$NoSkill, [string]$Version)
     $a = @("pipeline", "install", "--project-path", $ProjectDir)
+    # -Version は manifest に pipeline が無いときだけ呼び手が渡す（入っているときに付けると上書きする。
+    # 無いときに付けないと CLI が最新を入れ、6000.3.10 以前では Safe Mode で止まる。docs/design/pipeline-1.2-cli-1.4.md の方針 3）
+    if ($Version) { $a += @("--version", $Version) }
     if ($NoSkill) {
         $c = if ($CliVersion) { Compare-UappPipelineVersion $CliVersion.Trim() "1.1.0" } else { $null }
         if ($null -ne $c -and $c -ge 0) { $a += "--no-skill" }
     }
     return $a   # 要素は常に 4 つ以上なので素の配列で返す（`,` で包むと @() を通したとき二重の配列になる）
+}
+
+function Get-UappPipelineInstallVersion([string]$ProjectDir) {
+    # `pipeline install` に渡す版。manifest に com.unity.pipeline が無い（none）ときだけ、この Unity の版でキットが入れる版。
+    # ある・判定できない（unknown）ときは $null（付けない＝上書きの危険を取らない）
+    $s = Get-UappPipelinePackageState -ManifestPath (Join-UappPath $ProjectDir "Packages/manifest.json")
+    if ($s.State -eq "none") { return (Get-UappKitPipelineVersion -ProjectDir $ProjectDir) }
+    return $null
+}
+
+function Get-UappCliBlockedDialog {
+    <#
+      .SYNOPSIS
+      `unity status --format json` の応答（ConvertFrom-UappCliJson の結果）が「ダイアログで止まっている」と言っているなら、
+      題名の配列（空の題名を含む）を返す。言っていなければ $null。
+
+      .NOTES
+      信号は 2 つ（docs/design/pipeline-1.2-cli-1.4.md の方針 7）: `data.instances[*].blockedBy.reason` が `dialog`（Windows・mac の CLI 1.4.0 で実測）/
+      `errors[*].code` が `STATUS_BLOCKED_BY_DIALOG` で始まる（mac は `STATUS_BLOCKED_BY_DIALOG`・Windows の Safe Mode は `STATUS_BLOCKED_BY_DIALOG_SAFE_MODE`）。判定にメッセージは使わない（訳される）。
+      **mac のアラートは題名が無い**ので空文字が入りうる（題名で分岐しない）。
+    #>
+    param($Json)
+    if (-not $Json) { return $null }
+    $titles = [System.Collections.Generic.List[string]]::new()
+    $hit = $false
+    $insts = @()
+    try { if ($Json.data -and $Json.data.instances) { $insts = @($Json.data.instances) } } catch { }
+    foreach ($i in $insts) {
+        $b = $i.blockedBy
+        if ($b -and "$($b.reason)" -ceq "dialog") {
+            $hit = $true
+            foreach ($d in @($b.dialogs)) { if ($null -ne $d) { $titles.Add("$($d.title)") } }
+        }
+    }
+    try { foreach ($e in @($Json.errors)) { if ($e -and "$($e.code)".StartsWith("STATUS_BLOCKED_BY_DIALOG", [System.StringComparison]::Ordinal)) { $hit = $true } } } catch { }
+    if (-not $hit) { return $null }
+    return ,([string[]]$titles.ToArray())   # 題名が 0 件でも「止まっている」を伝えるため空の配列を返す（$null と区別）
+}
+
+function Step-UappBlockedDialog {
+    <#
+      .SYNOPSIS
+      接続待ちの 1 回ぶんの `unity status` を数え、止めるべきならメッセージを返す（止めないなら $null）。
+      **最初の観測から 20 秒以上・3 回続けて**「ダイアログで止まっている」と報告されたら止める（間に報告の無い回があれば数え直す）。
+      run-e2e と run-unity-tests の接続待ち 3 本が使う（docs/design/pipeline-1.2-cli-1.4.md の方針 7）。
+
+      .NOTES
+      -State は呼び手が持つハッシュテーブル（@{}。Streak・FirstAt・Stop をここに覚える）。-NowSeconds は試験用（既定は壁時計）。
+      止めてよいか（OS × CLI の版）は最初に止める条件がそろったときに 1 回だけ決める。Windows は CLI を起動しない（版を問わず止める）
+    #>
+    param([Parameter(Mandatory)][hashtable]$State, $Status, [scriptblock]$GetCliVersion, [string]$ProjectDir, [double]$NowSeconds = -1)
+    $now = if ($NowSeconds -ge 0) { $NowSeconds } else { [System.Diagnostics.Stopwatch]::GetTimestamp() / [double][System.Diagnostics.Stopwatch]::Frequency }
+    $json = if ($Status) { $Status.Json } else { $null }
+    $titles = Get-UappCliBlockedDialog $json
+    if ($null -eq $titles) { $State.Streak = 0; $State.FirstAt = $null; return $null }
+    $State.Streak = [int]$State.Streak + 1
+    if ($null -eq $State.FirstAt) { $State.FirstAt = $now }
+    if ($State.Streak -lt 3 -or ($now - [double]$State.FirstAt) -lt 20) { return $null }
+    if ($null -eq $State.Stop) {
+        $State.Stop = if (Test-UappWindows) { $true } else { Test-UappStopOnBlockedDialog $(if ($GetCliVersion) { & $GetCliVersion } else { $null }) }
+    }
+    if ($State.Stop) { return (Format-UappBlockedDialogMessage $titles $ProjectDir $json) }
+    return $null
+}
+
+function Test-UappStopOnBlockedDialog([AllowNull()][string]$CliVersion) {
+    # ダイアログの観測で接続待ちを止めてよいか。Windows は版を問わない。mac / Linux は CLI 1.4.0 以上だけ
+    # （1.2〜1.3 の mac は初回インポートの進捗ウィンドウをダイアログと誤報告しうる＝CLI 1.4.0 の変更履歴）。版が読めなければ止めない
+    if (Test-UappWindows) { return $true }
+    if (-not $CliVersion) { return $false }
+    $c = Compare-UappPipelineVersion $CliVersion.Trim() "1.4.0"
+    return ($null -ne $c -and $c -ge 0)
+}
+
+function Format-UappBlockedDialogMessage([string[]]$Titles, [string]$ProjectDir, $Json) {
+    # `-not @("")` は真になる（要素 1 つの配列は要素で評価される）ので、件数で見る
+    $t = if ($null -eq $Titles -or $Titles.Count -eq 0) { "（題名の報告なし）" }
+         else { (@($Titles | ForEach-Object { if ($_) { "「$_」" } else { "題名なし（macOS のアラートは題名が無い）" } }) -join "・") }
+    $log = Get-UappEditorLogPath
+    # CLI の報告（errors の code と message）は観測としてそのまま添える（Windows の Safe Mode はコンパイルエラーの本文が入る。訳されている）
+    $reported = @()
+    try { foreach ($e in @($Json.errors)) { if ($e -and "$($e.code)") { $m = "$($e.message)"; if ($m.Length -gt 800) { $m = $m.Substring(0, 800) + " …" }; $reported += "$($e.code): $m" } } } catch { }
+    $rep = if ($reported.Count -gt 0) { "`n  unity status の報告: " + ($reported -join " / ") } else { "" }
+    return ("エディタがダイアログで止まっています（unity status の「ダイアログで止まっている」という報告を 20 秒以上・3 回続けて観測した）: $t。待っても進まないので止めました。" + $rep +
+            "`n  候補（断定はしない）: ①コンパイルエラー（Enter Safe Mode?。com.unity.pipeline 1.2.0 × Unity 6000.3.10 以前もこの形）" +
+            " ②API Updater やパッケージの確認 ③人の操作待ちの別のダイアログ。" +
+            "`n  エディタの画面でダイアログを確かめ、$log を見てください（状態の確かめ方は unity-editor-status.ps1）。プロジェクト: $ProjectDir")
 }
 
 function ConvertFrom-UappCliJson {
@@ -1462,7 +1552,54 @@ function Get-UappPipelinePackageState {
 }
 
 # --- 導入するときに com.unity.pipeline をキットの検証済みの版へ上げる（docs/design/pipeline-upgrade-on-install.md） ---
-function Get-UappKitPipelineVersion { "1.0.1" }   # キットが検証した版（run-e2e の「検証済みの組み合わせ」・SETUP 5a と揃える）
+function Get-UappKitPipelineVersion {
+    <#
+      .SYNOPSIS
+      キットが入れる com.unity.pipeline の版。基準は検証した版（run-e2e の「検証済みの組み合わせ」・SETUP 5a と揃える）。
+      **-ProjectDir の Unity が 6000.3.0〜6000.3.10 なら 1.1.0**（docs/design/pipeline-1.2-cli-1.4.md の方針 2）。
+
+      .NOTES
+      1.2.0 は 6000.3.11f1 で公開された PanelSettings.renderMode を `#if UNITY_6000_3_OR_NEWER` の中で使うので、
+      6000.3.10 以前ではコンパイルできない（Windows で 6000.3.6f1 を実測。mac のセッションも同じ観測を報告）。patch の数だけを見る（a / b / f / p・c1 などの接尾辞は見ない）。
+      -ProjectDir なし・ProjectVersion が読めない・6000 未満は基準の版（6000 未満は呼び手が先に弾く）。
+    #>
+    param([string]$ProjectDir)
+    $base = Get-UappKitVerifiedPipelineVersion
+    if (-not $ProjectDir) { return $base }
+    $ev = Get-UappProjectEditorVersion $ProjectDir
+    if ($ev -and $ev -match '^6000\.3\.(\d+)' -and [int]$Matches[1] -lt 11) { return "1.1.0" }
+    return $base
+}
+function Get-UappKitVerifiedPipelineVersion { "1.2.0" }   # verify-all で通した版（上限で下げた版と区別して表示するため）
+
+# ProjectVersion.txt の m_EditorVersion（読めなければ $null）
+function Get-UappProjectEditorVersion([string]$ProjectDir) {
+    $p = Resolve-UappFsPath (Join-UappPath $ProjectDir "ProjectSettings/ProjectVersion.txt")
+    if (-not [System.IO.File]::Exists($p)) { return $null }
+    try { $t = [System.IO.File]::ReadAllText($p) } catch { return $null }
+    if ($t -match '(?m)^m_EditorVersion:[ \t]*(\S+)') { return $Matches[1] }   # 値が空のとき次の行を拾わないよう改行を越えない
+    return $null
+}
+
+# 入っている版が、この Unity の版ではコンパイルできない組み合わせか（1.2.0-pre.1 以上 × 上限 1.1.0）。
+# @{ Incompatible; Current; Cap; Editor } を返す。版が読めない値（file: / git）は判定しない
+function Test-UappPipelineIncompatible([string]$ProjectDir) {
+    $cap = Get-UappKitPipelineVersion -ProjectDir $ProjectDir
+    $s = Get-UappPipelinePackageState -ManifestPath (Join-UappPath $ProjectDir "Packages/manifest.json")
+    $cur = if ($s.State -eq "present") { $s.Version } else { $null }
+    $bad = $false
+    if ($cur -and $cap -eq "1.1.0") {
+        $c = Compare-UappPipelineVersion $cur "1.2.0-pre.1"
+        $bad = ($null -ne $c -and $c -ge 0)
+    }
+    return @{ Incompatible = $bad; Current = $cur; Cap = $cap; Editor = (Get-UappProjectEditorVersion $ProjectDir) }
+}
+
+# 相性の悪い組み合わせの案内（installer / 注入 / run-e2e / run-unity-tests で同じ文面）
+function Format-UappPipelineIncompatibleMessage($Inc) {
+    "com.unity.pipeline $($Inc.Current) は Unity $($Inc.Editor) ではコンパイルできません（1.2.0 は Unity 6000.3.11f1 以降が要る＝PanelSettings.renderMode。" +
+    "開くと Enter Safe Mode? で止まります）。Packages/manifest.json の com.unity.pipeline を $($Inc.Cap) に下げるか、Unity を 6000.3.11f1 以降へ上げてください（どちらにするかは利用者の判断。キットは書き換えません）"
+}
 
 # 版を比べる（a<b で -1・同じで 0・a>b で 1・版として読めなければ $null）。数字 3 つを数として比べ、
 # 同じならプレリリースの無い方が新しい。両方にあれば . で区切り、数字どうしは数・それ以外は文字（区別する）で比べる
@@ -1496,7 +1633,7 @@ function Test-UappUnity6Project([string]$ProjectDir) {
 
 # 導入先の pipeline の状態（absent / older / same / newer / unparsable / unknown）
 function Get-UappPipelineUpgradeState([string]$ProjectDir) {
-    $target = Get-UappKitPipelineVersion
+    $target = Get-UappKitPipelineVersion -ProjectDir $ProjectDir   # この Unity の版でキットが入れる版（6000.3.0〜10 は 1.1.0）
     $s = Get-UappPipelinePackageState -ManifestPath (Join-UappPath $ProjectDir "Packages/manifest.json")
     if ($s.State -eq "unknown") { return @{ State = "unknown"; Current = $null; Target = $target; Why = $s.Why } }
     if ($s.State -eq "none") { return @{ State = "absent"; Current = $null; Target = $target; Why = "" } }
@@ -1525,6 +1662,97 @@ function Set-UappPipelineVersion([string]$ProjectDir, [string]$From, [string]$To
     [System.IO.File]::WriteAllText($p, $new, [System.Text.UTF8Encoding]::new($bom))
 }
 
+# manifest の dependencies の先頭へ 1 行足す（全体を組み直さない＝差分を 1 行に。BOM と改行の形を保つ）。
+# 既にキーがあれば（完全一致）何もせず $false。足したら $true。dependencies が無い・読めなければ例外
+function Add-UappManifestDependency([string]$ProjectDir, [string]$Name, [string]$Version) {
+    $p = Resolve-UappFsPath (Join-UappPath $ProjectDir "Packages/manifest.json")
+    if (-not [System.IO.File]::Exists($p)) { throw "Packages/manifest.json がありません: $p" }
+    $bytes = [System.IO.File]::ReadAllBytes($p)
+    $bom = $bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF
+    $text = [System.IO.File]::ReadAllText($p)
+    $json = $text | ConvertFrom-Json
+    $props = if ($json.dependencies) { @($json.dependencies.PSObject.Properties) } else { @() }
+    if (@($props | Where-Object { $_.Name -ceq $Name }).Count -gt 0) { return $false }
+    # **JSON を組み直さずテキストへ 1 行挿す**（ConvertTo-Json は順序・書式・エスケープを変えるので、manifest 全体が差分になる）
+    $m = [regex]::Match($text, '"dependencies"\s*:\s*\{')
+    if (-not $m.Success) { throw "manifest.json の dependencies を解釈できません: $p" }
+    $nl = if ($text -match "`r`n") { "`r`n" } else { "`n" }
+    # **既存の要素が無ければカンマを付けない**（`{}` へカンマ付きで挿すと末尾カンマの不正 JSON になる）
+    $comma = if ($props.Count -gt 0) { "," } else { "" }
+    $entry = $nl + '    "' + $Name + '": "' + $Version + '"' + $comma
+    [System.IO.File]::WriteAllText($p, $text.Insert($m.Index + $m.Length, $entry), [System.Text.UTF8Encoding]::new($bom))
+    return $true
+}
+
+# pipeline を 1.2.0-pre.1 未満から以上へ上げるとき、com.unity.test-framework を manifest に足すか（1.2.0 が依存から外したため）。
+# @{ Action = none / add / skip / unknown / case; Version; Why } を返す（docs/design/pipeline-1.2-cli-1.4.md の表 4）
+function Get-UappTestFrameworkPlan([string]$ProjectDir, [string]$From, [string]$To) {
+    $tf = "com.unity.test-framework"
+    $cf = Compare-UappPipelineVersion $From "1.2.0-pre.1"; $ct = Compare-UappPipelineVersion $To "1.2.0-pre.1"
+    if ($null -eq $cf -or $null -eq $ct -or $cf -ge 0 -or $ct -lt 0) { return @{ Action = "none"; Version = $null; Why = "1.2.0 をまたがない" } }
+    try { $man = Get-Content -LiteralPath (Join-UappPath $ProjectDir "Packages/manifest.json") -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop }
+    catch { return @{ Action = "unknown"; Version = $null; Why = "manifest.json が読めない" } }
+    $names = if ($man.dependencies) { @($man.dependencies.PSObject.Properties.Name) } else { @() }
+    if ($names -ccontains $tf) { return @{ Action = "none"; Version = $null; Why = "manifest にある" } }
+    $other = @($names | Where-Object { $_ -eq $tf }) | Select-Object -First 1
+    if ($other) { return @{ Action = "case"; Version = $null; Why = "manifest のキー '$other' は $tf と大小文字が違う" } }
+    $lp = Resolve-UappFsPath (Join-UappPath $ProjectDir "Packages/packages-lock.json")
+    if (-not [System.IO.File]::Exists($lp)) { return @{ Action = "unknown"; Version = $null; Why = "packages-lock.json が無い" } }
+    try { $lock = [System.IO.File]::ReadAllText($lp) | ConvertFrom-Json -ErrorAction Stop } catch { return @{ Action = "unknown"; Version = $null; Why = "packages-lock.json が読めない" } }
+    # 空のファイルは ConvertFrom-Json が例外なしに $null を返す（「無い」に化けさせない）
+    if ($lock -isnot [System.Management.Automation.PSCustomObject]) { return @{ Action = "unknown"; Version = $null; Why = "packages-lock.json の中身が空か、オブジェクトではない" } }
+    $entry = if ($lock.dependencies) { @($lock.dependencies.PSObject.Properties | Where-Object { $_.Name -ceq $tf }) | Select-Object -First 1 } else { $null }
+    if (-not $entry) { return @{ Action = "none"; Version = $null; Why = "packages-lock.json に無い" } }
+    $src = "$($entry.Value.source)"; $ver = "$($entry.Value.version)"
+    if ($src -cin @("builtin", "registry") -and $ver) { return @{ Action = "add"; Version = $ver; Why = "lock の $tf $ver（source $src）" } }
+    return @{ Action = "skip"; Version = $null; Why = "lock の source が '$src'（manifest の行は足さない）" }
+}
+
+# 上げるときに人へ見せる注意（ask の文面と yes の出力で同じ）。文字列の配列
+function Get-UappPipelineRaiseNotes([string]$From, [string]$To, $Plan) {
+    $notes = @()
+    $c = Compare-UappPipelineVersion $To "1.2.0-pre.1"
+    if ($From -match '^0\.' -and $null -ne $c -and $c -ge 0) {
+        $notes += "0.x からの上げ: 0.x の pipeline の設定は引き継がれず、残った EditorPipelineManager.asset は missing script と表示されます（pipeline 1.2.0 の仕様。設定を引き継ぐなら 1.0.x / 1.1.x を経由して上げる）"
+    }
+    switch ($Plan.Action) {
+        "add"     { $notes += "com.unity.test-framework を manifest に 1 行足します（$($Plan.Why)。pipeline 1.2.0 が依存から外したので、足さないとテストの asmdef がコンパイルできなくなる）" }
+        "skip"    { $notes += "com.unity.test-framework は足しません（$($Plan.Why)）" }
+        "case"    { $notes += "com.unity.test-framework は足しません（$($Plan.Why)。意図を推測しないので、必要なら直してください）" }
+        "unknown" { $notes += "com.unity.test-framework を足すか判定できません（$($Plan.Why)）。テストを持つなら、pipeline 1.2.0 は test-framework を依存から外したので manifest に足してください" }
+    }
+    return $notes
+}
+
+# 上げる（書き換え ＋ test-framework ＋ 注意）。installer と注入の両方が使う（docs/design/pipeline-1.2-cli-1.4.md の方針 4）。
+# -Plan を渡せば計算し直さない（注入は書く前に記録するため、先に計算して渡す）。@{ Changed; From; To; AddedTestFramework } を返す
+function Invoke-UappPipelineRaise([string]$ProjectDir, [string]$From, [string]$To, $Plan) {
+    if (-not $Plan) { $Plan = Get-UappTestFrameworkPlan $ProjectDir $From $To }
+    # 足す前提（dependencies の { が見つかる）を先に確かめる。pipeline だけ上がって test-framework を足せない中途半端な状態で止めないため
+    if ($Plan.Action -eq "add") {
+        $mt = $null; try { $mt = [System.IO.File]::ReadAllText((Resolve-UappFsPath (Join-UappPath $ProjectDir "Packages/manifest.json"))) } catch { }
+        if (-not $mt -or -not [regex]::IsMatch($mt, '"dependencies"\s*:\s*\{')) { $Plan = @{ Action = "unknown"; Version = $null; Why = "manifest.json の dependencies に 1 行足す場所が見つからない" } }
+    }
+    Set-UappPipelineVersion $ProjectDir $From $To
+    Write-Host "  [OK] com.unity.pipeline を $From → $To に上げた（Packages/manifest.json の 1 行。packages-lock.json は次にエディタを開いたとき Unity が更新する）"
+    $added = $null
+    $notePlan = $Plan
+    if ($Plan.Action -eq "add") {
+        if (Add-UappManifestDependency $ProjectDir "com.unity.test-framework" $Plan.Version) {
+            $added = $Plan.Version
+            Write-Host "  [OK] com.unity.test-framework $added を manifest に足した（$($Plan.Why)。pipeline 1.2.0 が依存から外したので、足さないとテストの asmdef がコンパイルできなくなる）"
+        }
+        $notePlan = @{ Action = "none" }   # 足したことは上の行で出した（未来形の注意は ask の文面用）
+    }
+    foreach ($n in (Get-UappPipelineRaiseNotes $From $To $notePlan)) { Write-Host "  [注] $n" }
+    return @{ Changed = $true; From = $From; To = $To; AddedTestFramework = $added }
+}
+
+# 版の表示（上限で下げた版を「検証した版」と書かない）
+function Format-UappPipelineTargetLabel([string]$Target) {
+    if ($Target -ceq (Get-UappKitVerifiedPipelineVersion)) { "キットが検証した版 $Target" } else { "この Unity の版でキットが入れる版 $Target（6000.3.11f1 より前の Unity 向け）" }
+}
+
 # 実行し直す例を、実際に渡された引数から組み立てる（-PipelineUpgrade は除く。元の引数を落とすと、写した AI が -UiType や -Agents を既定に戻してしまう）
 function Format-UappRerunCommand([string]$ScriptPath, [System.Collections.IDictionary]$Bound) {
     $parts = @("& '" + ($ScriptPath -replace "'", "''") + "'")
@@ -1545,26 +1773,31 @@ function Invoke-UappPipelineUpgradeCheck([string]$ProjectDir, [string]$Mode, [st
     if ($u6 -eq $false) { return $none }   # Unity 6 より前は pipeline を使わない
     if ($null -eq $u6) { Write-Host "  [--] ProjectVersion.txt が読めないので com.unity.pipeline の版は確かめない"; return $none }
     $st = Get-UappPipelineUpgradeState $ProjectDir
+    $label = Format-UappPipelineTargetLabel $st.Target
     switch ($st.State) {
         "absent"     { return $none }
-        "same"       { Write-Host "  [--] com.unity.pipeline $($st.Current)（キットが検証した版と同じ）"; return $none }
-        "newer"      { Write-Host "  [--] com.unity.pipeline $($st.Current)（キットが検証した $($st.Target) より新しい。触らない）"; return $none }
+        "same"       { Write-Host "  [--] com.unity.pipeline $($st.Current)（$label と同じ）"; return $none }
+        "newer"      {
+            $inc = Test-UappPipelineIncompatible $ProjectDir
+            if ($inc.Incompatible) { Write-Host "  [!!] $(Format-UappPipelineIncompatibleMessage $inc)" }
+            else { Write-Host "  [--] com.unity.pipeline $($st.Current)（$label より新しい。触らない）" }
+            return $none
+        }
         "unparsable" { if ($st.Why) { Write-Host "  [--] Packages/manifest.json の $($st.Why)ので、版を確かめない（触らない）" } else { Write-Host "  [--] com.unity.pipeline の値 '$($st.Current)' は版ではない（file: や git の URL。意図して置いたものとして触らない）" }; return $none }
         "unknown"    { Write-Host "  [--] Packages/manifest.json を読めないので com.unity.pipeline の版は確かめない（$($st.Why)）"; return $none }
     }
     # older
-    if ($Mode -eq "no") { Write-Host "  [--] com.unity.pipeline $($st.Current) を上げない（-PipelineUpgrade no）。キットが検証したのは $($st.Target)"; return $none }
-    if ($Mode -eq "yes") {
-        Set-UappPipelineVersion $ProjectDir $st.Current $st.Target
-        Write-Host "  [OK] com.unity.pipeline を $($st.Current) → $($st.Target) に上げた（Packages/manifest.json の 1 行。packages-lock.json は次にエディタを開いたとき Unity が更新する）"
-        return @{ Changed = $true; From = $st.Current; To = $st.Target }
-    }
+    if ($Mode -eq "no") { Write-Host "  [--] com.unity.pipeline $($st.Current) を上げない（-PipelineUpgrade no）。$label"; return $none }
+    $plan = Get-UappTestFrameworkPlan $ProjectDir $st.Current $st.Target
+    if ($Mode -eq "yes") { return (Invoke-UappPipelineRaise $ProjectDir $st.Current $st.Target $plan) }
     # ask: 書き換える前に止めて、人に聞く材料を出す
     $locked = [System.IO.File]::Exists((Resolve-UappFsPath (Join-UappPath $ProjectDir "Temp/UnityLockfile")))
     Write-Host ""
-    Write-Host "[要確認] com.unity.pipeline が古い: $($st.Current)（キットが検証した版は $($st.Target)）。何も書き換えずに止めました（終了コード 4）。"
+    Write-Host "[要確認] com.unity.pipeline が古い: $($st.Current)（$label）。何も書き換えずに止めました（終了コード 4）。"
     Write-Host "  **導入している AI へ**: この内容をユーザーに見せ、上げるかを聞いてから、同じコマンドに -PipelineUpgrade yes（上げる）か no（上げない）を付けて実行し直してください。推奨は上げる。"
-    Write-Host "  上げると Packages/manifest.json の com.unity.pipeline の 1 行だけが変わります（packages-lock.json は次にエディタを開いたとき Unity が更新）。"
+    $tfLine = if ($plan.Action -eq "add") { "と、com.unity.test-framework の 1 行（足す）" } else { "" }
+    Write-Host "  上げると Packages/manifest.json の com.unity.pipeline の 1 行${tfLine}が変わります（packages-lock.json は次にエディタを開いたとき Unity が更新）。"
+    foreach ($n in (Get-UappPipelineRaiseNotes $st.Current $st.Target $plan)) { Write-Host "  [注] $n" }
     Write-Host "  上げないほうがよい場合: 意図して古い版に固定している（他のツールが古い版を前提にしている等）/ 上げたあとに確かめる時間が無い。"
     if ($locked) { Write-Host "  **推奨: いまは上げない** ― エディタがこのプロジェクトを開いている可能性があります（Temp/UnityLockfile がある）。閉じてから yes で実行し直すか、no で進めてください。" }
     if ($RerunHint) { Write-Host "  実行し直す例（元の引数のまま -PipelineUpgrade を足す）: $RerunHint -PipelineUpgrade yes" }

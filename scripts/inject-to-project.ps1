@@ -304,8 +304,12 @@ function Edit-DefineSymbols([string]$Target, [switch]$Remove, [string[]]$OnlyTar
 }
 
 # --- Packages/manifest.json（pipeline の追加・除去） -------------------------
-function Get-PipelineVersion {
-    # ハブ（このキット）が使っている版に合わせる。分からなければ既定
+function Get-PipelineVersion([string]$Target) {
+    # ハブ（このキット）が使っている版に合わせる。分からなければ既定。
+    # **対象の Unity が 6000.3.0〜10 なら 1.1.0 に抑える**（1.2.0 はコンパイルできない。docs/design/pipeline-1.2-cli-1.4.md の方針 2。
+    # 開発リポでは unity-nis の manifest を読むので、ここで先に抑える）
+    $cap = Get-UappKitPipelineVersion -ProjectDir $Target
+    if ($cap -cne (Get-UappKitVerifiedPipelineVersion)) { return $cap }
     $candidate = Join-UappPath $root "unity-nis\Packages\manifest.json"
     if (Test-Path -LiteralPath $candidate) {
         try {
@@ -315,7 +319,7 @@ function Get-PipelineVersion {
     }
     # 配布キットのハブには unity-nis が無いので、ここへ落ちるのが通常経路。
     # **キットが検証した版を既定にする**（run-e2e.ps1 の版差メッセージの「検証済みの組み合わせ」と揃える。docs/05 は版を書いていない）
-    return (Get-UappKitPipelineVersion)
+    return (Get-UappKitPipelineVersion -ProjectDir $Target)
 }
 
 function Test-PipelinePackagePresent([string]$Target) {
@@ -331,27 +335,13 @@ function Test-PipelinePackagePresent([string]$Target) {
 function Add-PipelinePackage([string]$Target) {
     $path = Join-UappPath $Target "Packages\manifest.json"
     if (-not (Test-Path -LiteralPath $path)) { throw "Packages\manifest.json がありません: $path" }
-    $manifestText = Get-Content -LiteralPath $path -Raw
-    $json = $manifestText | ConvertFrom-Json
+    $json = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
     if ($json.dependencies -and
         ($json.dependencies.PSObject.Properties.Name -contains $PIPELINE_PKG)) { return $null }
-    $version = Get-PipelineVersion
-    # **JSON を組み直さずテキストへ 1 行挿す**（ConvertTo-Json は順序・書式・エスケープを
-    # 変えるため、対象の manifest 全体が差分になる。人のリポジトリを荒らさない）
-    $needle = '"dependencies"'
-    $idx = $manifestText.IndexOf($needle)
-    if ($idx -lt 0) { throw "manifest.json に dependencies がありません: $path" }
-    $brace = $manifestText.IndexOf("{", $idx)
-    if ($brace -lt 0) { throw "manifest.json の dependencies を解釈できません: $path" }
-    $nl = if ($manifestText -match "`r`n") { "`r`n" } else { "`n" }
-    # **既存要素が無ければカンマを付けない**（`"dependencies": {}` へカンマ付きで挿すと
-    # 末尾カンマの不正 JSON になる。PowerShell は寛容に読むが、厳格なパーサーは拒否する
-    # ― レビュー指摘。Unity 自身が読めなくなる可能性がある）
-    $hasExisting = ($json.dependencies -and
-                    @($json.dependencies.PSObject.Properties).Count -gt 0)
-    $comma = if ($hasExisting) { "," } else { "" }
-    $entry = $nl + '    "' + $PIPELINE_PKG + '": "' + $version + '"' + $comma
-    Set-TargetText $path ($manifestText.Insert($brace + 1, $entry))
+    $version = Get-PipelineVersion $Target
+    # **JSON を組み直さずテキストへ 1 行挿す**（uapp-platform の Add-UappManifestDependency。BOM・改行・空の dependencies の扱いもそこ）
+    if (-not $json.dependencies) { throw "manifest.json に dependencies がありません: $path" }
+    [void](Add-UappManifestDependency $Target $PIPELINE_PKG $version)
     return $version
 }
 
@@ -528,24 +518,30 @@ function Invoke-Inject([string]$Target) {
     # 追加が要るかを先に判定して記録し、それから書く（define と同じ理由）
     $needPackage = -not (Test-PipelinePackagePresent $Target)
     if ($needPackage) {
-        $record.steps += [ordered]@{ kind = "package"; name = $PIPELINE_PKG; version = (Get-PipelineVersion) }
+        $record.steps += [ordered]@{ kind = "package"; name = $PIPELINE_PKG; version = (Get-PipelineVersion $Target) }
         Write-Record $Target $record
         $added = Add-PipelinePackage $Target
         Write-Host "  [OK] $PIPELINE_PKG $added を追加"
     } else {
         $pst = Get-UappPipelineUpgradeState $Target
         if ($pst.State -eq "older" -and $PipelineUpgrade -eq "yes" -and (Test-UappUnity6Project $Target)) {
-            # 上げる前に記録する（-Eject で元の版へ戻すため。define と同じ順序）
+            # 上げる前に記録する（-Eject で元の版へ戻すため。define と同じ順序）。test-framework を足すなら、それも書く前に記録する
+            $plan = Get-UappTestFrameworkPlan $Target $pst.Current $pst.Target
             $record.steps += [ordered]@{ kind = "package-upgrade"; name = $PIPELINE_PKG; from = $pst.Current; to = $pst.Target }
+            if ($plan.Action -eq "add") { $record.steps += [ordered]@{ kind = "package-add"; name = "com.unity.test-framework"; version = $plan.Version } }
             Write-Record $Target $record
-            Set-UappPipelineVersion $Target $pst.Current $pst.Target
-            Write-Host "  [OK] $PIPELINE_PKG を $($pst.Current) → $($pst.Target) に上げた（撤去時に $($pst.Current) へ戻す）"
+            [void](Invoke-UappPipelineRaise $Target $pst.Current $pst.Target $plan)
+            Write-Host "  [--] 撤去時に $PIPELINE_PKG を $($pst.Current) へ戻す$(if ($plan.Action -eq 'add') { '・足した com.unity.test-framework の行を消す' })"
         } elseif ($pst.State -eq "older") {
             $why = if ($PipelineUpgrade -eq "no") { "-PipelineUpgrade no" } else { "ProjectVersion.txt が読めない・Unity 6 より前のどちらか" }
-            Write-Host "  [--] $PIPELINE_PKG $($pst.Current) は上げない（$why。キットが検証したのは $($pst.Target)）"
+            Write-Host "  [--] $PIPELINE_PKG $($pst.Current) は上げない（$why。$(Format-UappPipelineTargetLabel $pst.Target)）"
         } else {
-            $what = switch ($pst.State) { "same" { "キットが検証した版と同じ" } "newer" { "キットが検証した版より新しい" } "unparsable" { "版ではない値（file: や git の URL）" } default { "版を確かめられない" } }
+            $label = Format-UappPipelineTargetLabel $pst.Target
+            $what = switch ($pst.State) { "same" { "$label と同じ" } "newer" { "$label より新しい" } "unparsable" { "版ではない値（file: や git の URL）" } default { "版を確かめられない" } }
             Write-Host "  [--] $PIPELINE_PKG は既にある（$what。撤去時も触らない）"
+            # ask のときは事前の確認（Invoke-UappPipelineUpgradeCheck）が同じ案内を出している（2 回出さない）
+            $inc = Test-UappPipelineIncompatible $Target
+            if ($inc.Incompatible -and $PipelineUpgrade -ne "ask") { Write-Host "  [!!] $(Format-UappPipelineIncompatibleMessage $inc)" }
         }
     }
 
@@ -736,6 +732,27 @@ function Invoke-Eject([string]$Target) {
                     } else {
                         Write-Host "  [--] $PIPELINE_PKG が注入で上げた版（$($step.to)）ではないので戻さない（今: $($now.Version)）"
                     }
+                }
+                "package-add" {
+                    # 今の値が注入で足した値のときだけ消す（人が書き換えていたら触らない。package-upgrade と同じ流儀）
+                    $mp = Join-UappPath $Target "Packages/manifest.json"
+                    $now = $null
+                    try { $d = (Get-Content -LiteralPath $mp -Raw | ConvertFrom-Json).dependencies; $pr = @($d.PSObject.Properties | Where-Object { $_.Name -ceq "$($step.name)" }) | Select-Object -First 1; if ($pr) { $now = "$($pr.Value)" } } catch { }
+                    # 同じ記録の package-upgrade を戻さない（利用者が pipeline の版を書き換えた）なら残す。
+                    # 撤去は記録の逆順なので、package-upgrade はまだ処理していない＝ここで同じ判定をする（pipeline 1.2.x のまま test-framework だけ消すとテストがコンパイルできなくなる）
+                    $upStep = @($record.steps | Where-Object { $_.kind -eq "package-upgrade" }) | Select-Object -First 1
+                    $pipeNow = Get-UappPipelinePackageState -ManifestPath $mp
+                    $willRevert = (-not $upStep) -or ($pipeNow.State -eq "present" -and "$($pipeNow.Version)" -ceq "$($upStep.to)")
+                    if ($null -eq $now) { Write-Host "  [--] $($step.name) は manifest に無い（何も消していません）" }
+                    elseif (-not $willRevert) { Write-Host "  [--] $($step.name) の行は残す（$PIPELINE_PKG が注入で上げた版 $($upStep.to) ではない（今: $($pipeNow.Version)）ので戻さず、test-framework の行も残す。pipeline 1.2.0 以上はこの行が無いとテストがコンパイルできない。要らなければ手で消す）" }
+                    elseif ($now -ceq "$($step.version)") {
+                        $raw = Get-Content -LiteralPath $mp -Raw
+                        $pattern = '\s*"' + [regex]::Escape("$($step.name)") + '"\s*:\s*"' + [regex]::Escape($now) + '"\s*,?'
+                        $cleaned = [regex]::Replace($raw, $pattern, "")
+                        $cleaned = [regex]::Replace($cleaned, ',(\s*)\}', '$1}')
+                        Set-TargetText $mp $cleaned
+                        Write-Host "  [戻] 注入で足した $($step.name) の行を消した"
+                    } else { Write-Host "  [--] $($step.name) が注入で足した値（$($step.version)）ではないので消さない（今: $now）" }
                 }
                 "config"  { $p = Join-UappPath $Target $step.path
                             if (Test-Path -LiteralPath $p) {

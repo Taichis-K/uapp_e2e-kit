@@ -316,9 +316,9 @@ AVDとエディタ、複数エディタの同時運用のポート設計は [doc
 
 新しいキット zip を展開して `install-to-project.ps1 -ProjectPath <プロジェクト>` を**再実行するだけ**。
 
-**com.unity.pipeline が古いと、何も書き換えずに終了コード 4 で止まる**（Unity 6 以降のプロジェクトで、キットが検証した版より古いとき）。
+**com.unity.pipeline が古いと、何も書き換えずに終了コード 4 で止まる**（Unity 6 以降のプロジェクトで、キットが入れる版より古いとき。入れる版は 1.2.0、Unity 6000.3.0〜6000.3.10 は 1.1.0＝1.2.0 はその Unity でコンパイルできない）。
 表示を見て上げるかを決め、`-PipelineUpgrade yes`（上げる。推奨）か `no`（上げない）を付けて実行し直す。
-上げると `Packages/manifest.json` の 1 行だけが変わる。`no` と答えた場合は、次の更新でもう一度聞かれる。
+上げると `Packages/manifest.json` の com.unity.pipeline の 1 行が変わる。1.2.0 へ上げるときは、`packages-lock.json` にある版で `com.unity.test-framework` の 1 行も足すことがある（1.2.0 が依存から外したため。足す・足さない・判定できないとその理由は、止まったときの表示と、上げたときの出力に出る）。`no` と答えた場合は、次の更新でもう一度聞かれる。
 
 **更新前のバックアップ:**
 
@@ -570,7 +570,8 @@ __pycache__/
 - 以下は自動では戻さない（実行後に案内が表示される）:
   1. Scripting Define Symbols の `UAPP_E2E_BRIDGE` 除去（検出状態を表示）
   2. 追加したパッケージが他で不要なら manifest から削除
-- installer が `-PipelineUpgrade yes` で上げた com.unity.pipeline の版は戻さない（上げた版のまま残る。**案内には出ない**。注入の `-Eject` は元の版へ戻す）
+- installer が `-PipelineUpgrade yes` で上げた com.unity.pipeline の版は戻さない（上げた版のまま残る。pipeline の版は**案内には出ない**。注入の `-Eject` は元の版へ戻す）。同時に足した `com.unity.test-framework` の行も残る（installer は足した記録を持たないので、pipeline が 1.2.0 以上なら「足した可能性がある」とだけ案内する）
+- Unity CLI 1.4.0 以降の `unity pipeline install`（エディタ直結の初回）が入れたエージェントのスキル（`.<クライアント>/skills/unity-pipeline/`）は消さない（見つかれば案内に出る。消すならプロジェクトのフォルダで `unity skill uninstall unity-pipeline`。そのスキルを持つ全クライアントが対象）
 
 ## 制約・注意
 

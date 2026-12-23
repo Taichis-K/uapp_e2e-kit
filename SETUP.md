@@ -354,18 +354,25 @@ Codex ユーザーでルート `AGENTS.md` が無いプロジェクトは `-Root
 Unity CLI 1.0.0 と 1.0.0-pre.1・0.10.0-exp.1 の組み合わせは、macOS・サンプル 1 本でエディタ直結・EditMode・エディタを閉じる処理だけを確かめた（キット 0.1.33 の並行検証）。
 1.0.1 は Unity CLI 1.0.1 で検証した（キット 0.1.34 のリリース検証。Windows と macOS でエディタ直結と EditMode。1.0.1 と 1.0.0 のコードの違いは `set_auto_tick` だけで、キットは使っていない）。
 **1.0.1 は Unity CLI 1.1.0 でも検証した**（キット 0.1.35 のリリース検証。Windows と macOS でエディタ直結と EditMode）。
-Unity CLI 1.1.0 から `unity pipeline install` がエージェントのスキル（unity-pipeline。利用者のホームの `.claude/skills/` など）も入れる。キットは CLI の既定に従うので、
-下の `run-e2e.ps1 -Editor` などをエディタが開いていない状態で実行する（キットが `pipeline install` を呼ぶ）と、スキルが入ることがある（どのクライアントに入るかは CLI が決める。実行しているエージェントと、既に Unity のスキルを持つクライアント＝CLI の変更履歴）。
-入れたくなければ `-UnityCliNoSkill`（`run-e2e.ps1` と `run-unity-tests.ps1`）か環境変数 `UAPP_E2E_UNITY_CLI_NO_SKILL=1` を付ける（CLI が 1.1.0 以上のときだけ `--no-skill` を付けて呼ぶ）。入ったスキルを消すのは `unity skill uninstall unity-pipeline`。
+**1.2.0 は Unity CLI 1.4.0 で検証した**（キット 0.1.36 のリリース検証。Windows と macOS でエディタ直結と EditMode）。
+**1.2.0 は Unity 6000.3.10 以前ではコンパイルできない**（6000.3.11f1 で公開された `PanelSettings.renderMode` を使うため。開くと `Enter Safe Mode?` で止まる）。
+そのためキットは、プロジェクトの Unity が **6000.3.0〜6000.3.10 なら 1.1.0** を入れる（1.1.0 は Unity CLI 1.4.0・Unity 6000.3.6f1 で、Windows のエディタ直結と EditMode を確かめた）。
+6000.3 以外（6000.0〜6000.2・6000.4 以降）と 6000.3.11f1 以降は 1.2.0（1.2.0 が通ることを確かめたのは 6000.2.10f1 と 6000.3.31f1。6000.0・6000.1・6000.4 以降と 6000.3.11f1 そのものは未実測）。
+**1.2.0 は `com.unity.test-framework` を依存から外した**。古い pipeline 経由で test-framework を得ていたプロジェクトは、1.2.0 に上げるとテストの asmdef がコンパイルできなくなる。
+installer と注入が pipeline を上げるときは、`Packages/packages-lock.json` にある版で `com.unity.test-framework` を manifest に 1 行足す（足せない・判定できないときは理由を出す）。自分で上げるなら manifest に足しておく。
+Unity CLI 1.1.0 から `unity pipeline install` がエージェントのスキル（unity-pipeline）も入れる。**Unity CLI 1.4.0 からは、入る場所がプロジェクトの中**（エージェントごとのフォルダ。例: Claude Code なら `.claude/skills/unity-pipeline/`）になり、`git status` に出る。
+キットは CLI の既定に従うので、下の `run-e2e.ps1 -Editor` などをエディタが開いていない状態で実行する（キットが `pipeline install` を呼ぶ）と、スキルが入ることがある（どのクライアントに入るかは CLI が決める。実行しているエージェントと、既に Unity のスキルを持つクライアント＝CLI の変更履歴）。
+入れたくなければ `-UnityCliNoSkill`（`run-e2e.ps1` と `run-unity-tests.ps1`）か環境変数 `UAPP_E2E_UNITY_CLI_NO_SKILL=1` を付ける（CLI が 1.1.0 以上のときだけ `--no-skill` を付けて呼ぶ）。
+入ったスキルを消すのは、**そのプロジェクトのフォルダで** `unity skill uninstall unity-pipeline`（プロジェクトの中のコピーは、その中で実行したときだけ対象になる。既定でそのスキルを持つ全クライアントが対象）。
 スキルとキットの手順が食い違うときの扱いは `CLAUDE.md`（このキットの運用ガイド）の「失敗解析の優先順位」の節にある、`unity cmd` を直接叩くときの段落。
-入る版は経路で違う: **注入モード（`inject-to-project.ps1`）が足す既定の版は 1.0.1**（すでに古い版が入っていれば手順 1 の確認のうえで上げる）/
-installer の経路では、下の `run-e2e.ps1 -Editor` の初回に Unity CLI の `unity pipeline install` が入れる版になる。
+**入る版はキットが決める**（`--version` を付けて呼ぶので、**Unity CLI は 1.4.0 に上げてから実行する**。1.0.x・1.1.0 の CLI が `--version` を受けるかは未実測）: 注入モード（`inject-to-project.ps1`）が足す版と、installer の経路で下の `run-e2e.ps1 -Editor` の初回にキットが `unity pipeline install --version <版>` で入れる版は、どちらも上の規則（1.2.0、6000.3.0〜10 は 1.1.0）。
+すでに古い版が入っていれば、installer と注入が手順 1 の確認のうえで上げる。自分で `unity pipeline upgrade` や `unity pipeline install --force` を叩くと最新が入る（6000.3.10 以前では止まる）。
 入っている版は `Packages/packages-lock.json` の `com.unity.pipeline` の `version` で見る。
-**推奨は pipeline を 1.0.1 に上げ、Unity CLI を 1.1.0 に揃えること**（pipeline 1.0.1 と Unity CLI 1.0.0 以前の組み合わせは未実測）。
-pipeline を 1.0.0 のまま使うなら Unity CLI 1.0.0、1.0.0-pre.1 のままなら Unity CLI 1.0.0-beta.17（または 1.0.0。上の行）が検証した組み合わせ（Unity CLI 1.0.1・1.1.0 との組み合わせは未実測）。
-pipeline を上げずに 0.10 以前のまま使う場合も、検証した組み合わせはこの段落の上の行（Unity CLI 1.0.1・1.1.0 との組み合わせ、Unity CLI 1.0.0 と 0.9.1 以前の組み合わせは未実測）。
-pipeline が 1.0.1 で `unity --version` が 1.0.1 より前なら `unity upgrade` で上げてから実行する（1.0.1 と 1.1.0 はどちらも確かめてある＝上の行）
-（0.8.0-exp.1 と 1.0.0-beta.16 の組み合わせは未実測。**入っている版が古ければ、installer と注入が手順 1 の確認のうえで 1.0.1 へ上げる**。
+**推奨は pipeline を 1.2.0（6000.3.0〜10 は 1.1.0）に上げ、Unity CLI を 1.4.0 に揃えること**（pipeline 1.2.0 と Unity CLI 1.3.0 以前の組み合わせは未実測）。
+pipeline を 1.0.1 のまま使うなら Unity CLI 1.1.0（または 1.0.1）、1.0.0 のままなら Unity CLI 1.0.0、1.0.0-pre.1 のままなら Unity CLI 1.0.0-beta.17（または 1.0.0。上の行）が検証した組み合わせ（Unity CLI 1.4.0 との組み合わせは未実測）。
+pipeline を上げずに 0.10 以前のまま使う場合も、検証した組み合わせはこの段落の上の行（Unity CLI 1.0.1 以降との組み合わせ、Unity CLI 1.0.0 と 0.9.1 以前の組み合わせは未実測）。
+0.x から 1.2.0 へ上げると、0.x の pipeline の設定は引き継がれず、残った `EditorPipelineManager.asset` は missing script と表示される（pipeline 1.2.0 の仕様。installer と注入は上げるときにこの注意を出す）
+（0.8.0-exp.1 と 1.0.0-beta.16 の組み合わせは未実測。
 上げなかった場合は `run-e2e.ps1 -Editor` が注意を 1 行出す。注入の対象なら `-Eject` してから `-PipelineUpgrade yes` で注入し直す）:
 
 ```powershell
@@ -386,10 +393,11 @@ pipeline が 1.0.1 で `unity --version` が 1.0.1 より前なら `unity upgrad
 |---|---|
 | 最初の `unity status` が応答しない（既定 60 秒。`-UnityCliProbeSeconds` で延ばせる） | その場で止まる。`unity doctor` で状態を見て、認証が切れていれば `unity auth login`（CLI を使わない手動の手順は下） |
 | エディタが Pipeline に接続している | そのまま使う |
-| このプロジェクトを開いている Unity がいない | `unity pipeline install` を呼ぶ（入っていなければ `Packages/manifest.json` に追加する。入る版は Unity CLI が選ぶ。Unity CLI 1.1.0 以上はエージェントのスキルも入る（`-UnityCliNoSkill` で止める）。失敗すればそこで止まる）→ エディタを開き、接続して準備が終わる（ready）まで 600 秒ほど待つ。超えたら止まるので `Editor.log` を見る |
-| このプロジェクトが掴まれているのに Pipeline が応答しない | コンパイル中の可能性があるので 300 秒ほど待つ（応答すればその時点で進む）。待ち終えて掴まれていなければ上の行の動きへ進む。まだ掴まれていれば「エディタは既にこのプロジェクトを開いていますが、Pipeline に接続していません」で止まる（二重起動はしない）＝下の「止まったら」へ |
+| このプロジェクトを開いている Unity がいない | 入っている pipeline がこの Unity の版でコンパイルできない組み合わせ（1.2.0 以上 × 6000.3.10 以前）なら、開く前に止まる。そうでなければ `unity pipeline install` を呼ぶ（入っていなければ `Packages/manifest.json` に、上の規則の版を `--version` で指定して追加する。Unity CLI 1.1.0 以上はエージェントのスキルも入る（`-UnityCliNoSkill` で止める）。失敗すればそこで止まる）→ エディタを開き、接続して準備が終わる（ready）まで 600 秒ほど待つ。超えたら止まるので `Editor.log` を見る |
+| このプロジェクトが掴まれているのに Pipeline が応答しない | コンパイル中か、ダイアログで止まっている可能性があるので 300 秒ほど待つ（ダイアログなら下の注記のとおり途中で止まる）（応答すればその時点で進む）。待ち終えて掴まれていなければ上の行の動きへ進む。まだ掴まれていれば「エディタは既にこのプロジェクトを開いていますが、Pipeline に接続していません」で止まる（二重起動はしない）＝下の「止まったら」へ |
 
 - 待ち時間は、1 回の確認に最長 60 秒かかるぶん少し延びることがある
+- どの待ちでも、`unity status` が「エディタがダイアログで止まっている」（`blockedBy`）と 3 回続けて言えば、待たずに止まる（`Enter Safe Mode?` などは待っても進まないため。Windows では CLI の版を問わず、macOS では Unity CLI 1.4.0 以上のとき。macOS では題名が無いことがあり（Safe Mode などのアラート）、そのときは題名なしと出る）。新しい版の Unity を初めて GUI で開くと「Unity Editor Software Terms」（利用規約への同意）で止まることがある＝ batchmode では出ない。エディタの画面で同意してから実行し直す。メッセージに候補（コンパイルエラー・確認のダイアログ・人の操作待ち）と `Editor.log` の場所が出るので、エディタの画面でダイアログを確かめる
 - 「掴まれている」には、エディタが開いているときのほか、同じプロジェクトを batchmode の Unity が掴んでいるときと、Unity のプロセスを判定できないときも入る
 - どの経路でも、接続したあとに版差の確認として eval を 1 回送る。失敗すれば理由を出して止まり（版の食い違いなら検証済みの組み合わせもメッセージに出る）、一過性と分かった失敗なら先へ進む
 

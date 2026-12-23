@@ -27,15 +27,15 @@ import time
 from pathlib import Path
 
 def _eval_command() -> list[str]:
-    """送る eval の名前。`UAPP_E2E_PIPELINE_STYLE` が完全一致で `grouped` なら `script eval`。
+    """送る eval の名前。`UAPP_E2E_PIPELINE_STYLE` が完全一致で `legacy` のときだけ `eval`（0.8 以前）。
 
-    それ以外（未設定・`Grouped` を含む）は `eval`（PowerShell 側の `-ceq` と揃える）。
-    未設定のまま 0.9 のエディタへ送っても、どのグループにも 1 つしか無い名前は
-    グループを省いて解決される（接続の資料の規則。実測）。送り直しはしない。
+    それ以外（未設定・`grouped`・`Grouped`・`LEGACY` を含む）は `script eval`（基準は 1.0。PowerShell 側の `-ceq` と揃える）。
+    Unity CLI 1.2.0 からグループの無い名前は警告つきで、2.0 で廃止される（docs/design/pipeline-1.2-cli-1.4.md の方針 9）。
+    送り直しはしない。
     """
-    if os.environ.get("UAPP_E2E_PIPELINE_STYLE") == "grouped":
-        return ["script", "eval"]
-    return ["eval"]
+    if os.environ.get("UAPP_E2E_PIPELINE_STYLE") == "legacy":
+        return ["eval"]
+    return ["script", "eval"]
 
 
 TIMEOUT_SEC = 60

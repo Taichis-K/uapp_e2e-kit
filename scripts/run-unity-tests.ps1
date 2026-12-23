@@ -471,12 +471,22 @@ if ($Editor) {
     # 「未接続」と決めない（決めると下でエディタを起動しにいく）
     # 1 回目は上で取ったプローブ結果を再利用する（同じコマンドを二度叩かない）。
     # 以降の再取得も**必ず時間制限つき**（CLI 側が壊れると無言でハングする）
+    # ダイアログ（Enter Safe Mode? など）で止まったエディタは待っても進まない。unity status の blockedBy を
+    # 最初の観測から 20 秒以上・3 回続けて観測したら止める（3 本の待ちすべて。Windows か CLI 1.4.0 以上だけ。docs/design/pipeline-1.2-cli-1.4.md の方針 7）
+    $dialogState = @{ Streak = 0; FirstAt = $null; Stop = $null }
+    function Step-BlockedDialog($Status) {
+        $m = Step-UappBlockedDialog -State $dialogState -Status $Status -ProjectDir $projectDir `
+            -GetCliVersion { Get-UappUnityCliVersion -UnityCli $unityCli -GlobalArgs $cliGlobalArgs }
+        if ($m) { throw $m }
+    }
     $st = $cliStatus
     for ($attempt = 0; $attempt -lt 3; $attempt++) {
         if (Test-CliConnected -Status $st) { break }
+        Step-BlockedDialog $st
         Start-Sleep -Seconds 2
         $st = Get-UnityCliStatus -Cli $unityCli -ProjectDir $projectDir -TimeoutSeconds $UnityCliProbeSeconds -GlobalArgs $cliGlobalArgs
     }
+    if (-not (Test-CliConnected -Status $st)) { Step-BlockedDialog $st }
     if (-not (Test-CliConnected -Status $st)) {
         # **既に開いているプロジェクトを二重に開かない**。Unity は開いている間 Temp\UnityLockfile を作る。
         # status が一時的に応答しないだけで `unity open` すると、利用者の画面に
@@ -485,12 +495,13 @@ if ($Editor) {
         # **コンパイル/ドメインリロード中**。数秒であきらめず、腰を据えて待つ
         # （C# を直した直後に -Editor を叩くのは日常なので、ここで落ちると使い物にならない）
         if (Test-UnityProjectLocked -ProjectDir $projectDir) {
-            Write-Host "[$projectName] エディタは起動中だが Pipeline が応答しない（コンパイル中の可能性）。最大 300 秒待ちます..."
+            Write-Host "[$projectName] エディタは起動中だが Pipeline が応答しない（コンパイル中か、ダイアログで止まっている可能性。ダイアログなら途中で止める）。最大 300 秒待ちます..."
             $wait = [System.Diagnostics.Stopwatch]::StartNew()
             while ($wait.Elapsed.TotalSeconds -lt 300) {
                 Start-Sleep -Seconds 3
                 $st = Get-UnityCliStatus -Cli $unityCli -ProjectDir $projectDir -TimeoutSeconds $UnityCliProbeSeconds -GlobalArgs $cliGlobalArgs
                 if (Test-CliConnected -Status $st) { break }
+                Step-BlockedDialog $st
             }
             Write-Host "[$projectName] 待機 $([int]$wait.Elapsed.TotalSeconds) 秒"
         }
@@ -507,12 +518,16 @@ if ($Editor) {
                    "エディタを閉じてよいなら -Editor を外して batchmode で実行できます。" +
                    "`n  status の応答: $lastStatus")
         }
+        # この Unity の版ではコンパイルできない pipeline が入っているなら、開く前に止める（開くと Enter Safe Mode? で止まる）
+        $inc = Test-UappPipelineIncompatible $projectDir
+        if ($inc.Incompatible) { throw (Format-UappPipelineIncompatibleMessage $inc) }
         Write-Host "[$projectName] エディタ未接続。Pipeline パッケージを確認してエディタを起動します..."
         # -UnityCliNoSkill のときだけ、CLI 1.1.0 以上に --no-skill を付ける（既定は CLI の既定どおりスキルを入れる。docs/design/cli-pipeline-install-no-skill.md）。
         # 失敗は捨てずに警告へ出す（捨てると接続待ちのタイムアウトという遠い症状になる）
         $noSkill = Resolve-UappUnityCliNoSkill -Switch:$UnityCliNoSkill
         $cliVer = if ($noSkill) { Get-UappUnityCliVersion -UnityCli $unityCli -GlobalArgs $cliGlobalArgs } else { $null }
-        $installArgs = Get-UappPipelineInstallArgs -ProjectDir $projectDir -CliVersion $cliVer -NoSkill:$noSkill
+        # 未導入のときだけ、この Unity の版でキットが入れる版を --version で渡す（渡さないと CLI が最新を入れる。docs/design/pipeline-1.2-cli-1.4.md の方針 3）
+        $installArgs = Get-UappPipelineInstallArgs -ProjectDir $projectDir -CliVersion $cliVer -NoSkill:$noSkill -Version (Get-UappPipelineInstallVersion $projectDir)
         $installOut = & $unityCli @cliGlobalArgs @installArgs --format json --no-banner 2>&1
         if ($LASTEXITCODE -ne 0) { Write-Warning ("unity pipeline install が終了コード $LASTEXITCODE で失敗しました（このまま起動を試みます）: " + (($installOut | Out-String).Trim())) }
         # **パスは引用する**（-ArgumentList の配列は空白結合されるため、空白入りのパスが割れる）
@@ -522,6 +537,7 @@ if ($Editor) {
             Start-Sleep -Seconds 5
             $st = Get-UnityCliStatus -Cli $unityCli -ProjectDir $projectDir -TimeoutSeconds $UnityCliProbeSeconds -GlobalArgs $cliGlobalArgs
             if ((Test-CliConnected -Status $st) -and $st.Json.data.instances[0].state -eq "ready") { break }
+            Step-BlockedDialog $st
             if ($sw.Elapsed.TotalSeconds -gt 600) { throw "エディタの Pipeline 接続待ちがタイムアウト（600秒）。Editor.log を確認（macOS なら画面ロック中でもこうなる。docs/ai-loop.md）" }
         }
         Write-Host "[$projectName] エディタ接続完了（$([int]$sw.Elapsed.TotalSeconds)秒）"
@@ -784,6 +800,11 @@ if ($Editor) {
 }
 
 # --- 経路B: batchmode（Unity をもう1つ起動する）---------------------------------
+
+# この Unity の版ではコンパイルできない pipeline が入っているなら、起動する前に止める
+# （batchmode ではダイアログが出ず、原因から遠いコンパイル失敗になる。docs/design/pipeline-1.2-cli-1.4.md の方針 2）
+$incB = Test-UappPipelineIncompatible $projectDir
+if ($incB.Incompatible) { throw (Format-UappPipelineIncompatibleMessage $incB) }
 
 # **前回の走行と混ざらないよう、ログを 1 回だけ消す**（issue #50）。
 # 失敗時の案内はこのログから真因（コンパイルエラー）を読むので、**古い痕跡が残っていると

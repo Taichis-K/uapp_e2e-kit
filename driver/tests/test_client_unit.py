@@ -648,13 +648,15 @@ def test_logs_sends_only_given_arguments(monkeypatch):
 
 # --- editor_screenshot が送る eval の名前（com.unity.pipeline 0.9 のグループ付きの名前） ---
 # run-e2e が版を見て決めた形式を UAPP_E2E_PIPELINE_STYLE で渡す（docs/design/pipeline-0.9.md）。
-# 完全一致の "grouped" だけが `script eval`。綴りの違う値は既定（`eval`）に倒す
+# 完全一致の "legacy" だけが `eval`。綴りの違う値・未設定は既定（`script eval`。基準は 1.0）に倒す
+# （docs/design/pipeline-1.2-cli-1.4.md の方針 9。Unity CLI 1.2.0 からグループの無い名前は警告つき）
 
 @pytest.mark.parametrize("value, expected", [
     ("grouped", ["script", "eval"]),
     ("legacy", ["eval"]),
-    (None, ["eval"]),
-    ("Grouped", ["eval"]),
+    (None, ["script", "eval"]),
+    ("Grouped", ["script", "eval"]),
+    ("LEGACY", ["script", "eval"]),
 ])
 def test_editor_screenshot_eval_command_follows_pipeline_style(monkeypatch, value, expected):
     from e2e_driver.editor_screenshot import _eval_command
